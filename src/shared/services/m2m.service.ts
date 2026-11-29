@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import * as core from 'tc-core-library-js';
+import { createM2MClient } from 'tc-core-library-js';
 import { M2MConfig } from '../../../config/config';
 
 /**
@@ -14,7 +14,7 @@ export class M2MService {
   async getM2mToken(): Promise<string> {
     const m2mConfig = M2MConfig();
 
-    const m2mAuth = core.auth.m2m({
+    const m2mAuth = createM2MClient({
       AUTH0_URL: m2mConfig.url,
       AUTH0_AUDIENCE: m2mConfig.audience,
       AUTH0_PROXY_SERVER_URL: m2mConfig.proxyServerUrl,
