@@ -7,7 +7,6 @@ export const AppConfig = {
   uniqueGmailValidation: process.env.UNIQUE_GMAIL_VALIDATION === 'true' || false,
   prismaTransactionTimeout: process.env.PRISMA_TRANSACTION_TIMEOUT ? parseInt(process.env.PRISMA_TRANSACTION_TIMEOUT ) : 60000, // Sets the timeout to 60 seconds
 
-  authSecret: process.env.AUTH_SECRET || 'secret',
   validIssuers: process.env.VALID_ISSUERS
     ? process.env.VALID_ISSUERS.replace(/\\"/g, '')
     : '["https://api.topcoder-dev.com", "https://api.topcoder.com","https://topcoder-dev.auth0.com/"]',

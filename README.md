@@ -10,7 +10,9 @@ Before running the application, copy the example file:
 cp .env.example .env
 ```
 
-Then edit `.env` so it matches your local setup.
+Then edit `.env` so it matches your local setup. Generate a local signing key with
+`openssl rand -hex 32` and set `AUTH_SECRET` to that value in the API and mock
+script environments. Use Node.js 22.13 or later.
 
 If you want project billing-account lookups to resolve markup from the
 billing-accounts service before falling back to Salesforce, set
@@ -55,6 +57,7 @@ pnpm run seed-data
 pnpm exec ts-node mock/jwt.ts
 
 # Run mock api
+# Set MOCK_M2M_TOKEN to the Full M2M Token printed by mock/jwt.ts.
 node mock/mock-api.js
 ```
 
@@ -75,6 +78,7 @@ pnpm run init-db
 pnpm run seed-data
 
 # Run mock api
+# Set MOCK_M2M_TOKEN to the Full M2M Token printed by mock/jwt.ts.
 node mock/mock-api.js
 
 # Start application

@@ -1,35 +1,53 @@
 import { Injectable, NestMiddleware } from '@nestjs/common';
-import { Request, Response, NextFunction } from 'express';
-
-// tc-core-library-js is CommonJS only, import via require
-// eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-unsafe-assignment
-const tcCore = require('tc-core-library-js');
+import { NextFunction, Request, Response } from 'express';
+import { createJwtVerifier, type AuthUser } from 'tc-core-library-js';
 
 @Injectable()
 export class AuthMiddleware implements NestMiddleware {
-  private jwtAuthenticator: any;
-
-  constructor() {
-    // The library exposes middleware.jwtAuthenticator(AUTH_SECRET?) and will attach req.authUser
-    // See appirio-tech/tc-core-library-js README for details.
-    const secret = process.env.AUTH_SECRET;
-    const validIssuers =
+  private readonly verifier = createJwtVerifier({
+    AUTH_SECRET: process.env.AUTH_SECRET,
+    VALID_ISSUERS:
       process.env.VALID_ISSUERS ||
-      '["https://api.topcoder.com","https://topcoder-dev.auth0.com/"]';
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access
-    this.jwtAuthenticator = tcCore.middleware.jwtAuthenticator({
-      AUTH_SECRET: secret,
-      VALID_ISSUERS: validIssuers,
-    });
-  }
+      '["https://api.topcoder.com","https://topcoder-dev.auth0.com/"]',
+    JWT_AUDIENCE: process.env.JWT_AUDIENCE,
+    AUTH0_AUDIENCE: process.env.AUTH0_AUDIENCE,
+  });
 
-  use(req: Request, res: Response, next: NextFunction) {
-    // If no Authorization header is present, continue (many GET endpoints may be public).
-    // Controllers/guards can still enforce roles/scopes where required.
-    if (!req.headers['authorization']) {
+  async use(
+    req: Request & { id?: string; authUser?: AuthUser },
+    res: Response,
+    next: NextFunction,
+  ) {
+    if (!req.headers.authorization) return next();
+    const match = /^Bearer (\S+)$/.exec(req.headers.authorization);
+    if (match) {
+      try {
+        const user = await this.verifier.verify(match[1]);
+        if (typeof user.userId === 'string') {
+          const id = Number(user.userId);
+          if (!Number.isSafeInteger(id)) throw new Error('Invalid project user ID');
+          user.userId = id;
+        }
+        req.authUser = user;
+      } catch {
+        this.forbidden(req, res);
+        return;
+      }
       return next();
     }
 
-    return this.jwtAuthenticator(req, res, next); // eslint-disable-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return
+    this.forbidden(req, res);
+  }
+
+  private forbidden(req: Request & { id?: string }, res: Response) {
+    res.status(403).json({
+      id: req.id,
+      version: 'v3',
+      result: {
+        success: false,
+        status: 403,
+        content: { message: 'Invalid or expired access token' },
+      },
+    });
   }
 }
