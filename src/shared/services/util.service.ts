@@ -19,7 +19,6 @@ import {
   get,
   map,
   includes,
-  intersection,
   defaults,
   assign,
   isArray,
@@ -248,8 +247,11 @@ export class UtilService {
    *
    * @return {Array}            Filtered array of member detail objects
    */
-  async getObjectsWithMemberDetails(members, fields, req) {
-    if (!fields || isEmpty(fields) || isEmpty(members)) {
+  async getObjectsWithMemberDetails(members, fields: string[], req) {
+    if (fields != null && !Array.isArray(fields)) {
+      throw new BadRequestException('fields must be an array');
+    }
+    if (!fields?.length || isEmpty(members)) {
       return members;
     }
 
@@ -268,14 +270,17 @@ export class UtilService {
       );
 
       let allMemberDetails: any = [];
+      const needsTraits = memberTraitFields.some((field) =>
+        fields.includes(field),
+      );
       if (
-        intersection(fields, union(memberDetailFields, memberTraitFields))
-          .length > 0
+        needsTraits ||
+        memberDetailFields.some((field) => fields.includes(field))
       ) {
         const userIds = reject(map(members, 'userId'), isNil); // some invites may have no `userId`
         allMemberDetails = await this.getMemberDetailsByUserIds(userIds);
 
-        if (intersection(fields, memberTraitFields).length > 0) {
+        if (needsTraits) {
           const promises = map(allMemberDetails, (member) =>
             this.getMemberTraitsByHandle(member.handle).catch((err) => {
               this.logger.error(

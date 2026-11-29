@@ -44,7 +44,6 @@ import {
   assign,
   cloneDeep,
   find,
-  difference,
   filter,
   remove,
   some,
@@ -111,6 +110,12 @@ export class ProjectMemberInviteService {
         ALLOWED_PROJECT_MEMBER_INVITE_FIELDS,
       ) || ALLOWED_PROJECT_MEMBER_INVITE_FIELDS;
 
+    if (dto.handles != null && !Array.isArray(dto.handles)) {
+      throw new BadRequestException('handles must be an array');
+    }
+    if (dto.emails != null && !Array.isArray(dto.emails)) {
+      throw new BadRequestException('emails must be an array');
+    }
     if (!dto.handles && !dto.emails) {
       throw new BadRequestException('Either handles or emails are required');
     }
@@ -162,19 +167,14 @@ export class ProjectMemberInviteService {
       const lowerCaseHandles = dto.handles.map((handle) =>
         handle.toLowerCase(),
       );
-      const existentHandles = map(inviteUsers, 'handleLower');
-      failed = concat(
-        failed,
-        map(difference(lowerCaseHandles, existentHandles), (handle) =>
-          assign(
-            {},
-            {
-              handle,
-              message: errorMessageHandleNotExist,
-            },
-          ),
-        ),
+      const existentHandles = new Set(
+        inviteUsers.map((user) => user.handleLower),
       );
+      for (const handle of lowerCaseHandles) {
+        if (!existentHandles.has(handle)) {
+          failed.push({ handle, message: errorMessageHandleNotExist });
+        }
+      }
     }
 
     this.logger.debug(`Invite users: ${JSON.stringify(inviteUsers)}`);
@@ -250,7 +250,7 @@ export class ProjectMemberInviteService {
         const message = `Emails can only be used for ${PROJECT_MEMBER_ROLE.CUSTOMER}`;
         failed = concat(
           failed,
-          map(dto.emails, (email) => assign({}, { email, message })),
+          dto.emails.map((email) => ({ email, message })),
         );
         delete dto.emails;
       }
@@ -416,7 +416,7 @@ export class ProjectMemberInviteService {
    * @returns {Promise<Promise[]>} list of promises
    */
   private async buildCreateInvitePromises(
-    inviteEmails,
+    inviteEmails: string[] | undefined,
     inviteUserIds,
     invites,
     data,
@@ -553,26 +553,27 @@ export class ProjectMemberInviteService {
         });
 
         // remove invites for users that are invited already
-        remove(nonExistentUserEmails, (email) =>
-          some(invites, (i) => {
-            const areEmailsSame = this.compareEmail(i.email, email, {
-              UNIQUE_GMAIL_VALIDATION: AppConfig.uniqueGmailValidation,
-            });
-            if (areEmailsSame) {
-              failed.push(
-                assign(
-                  {},
-                  {
-                    email: i.email,
-                    message: errMessageForAlreadyInvitedUsers,
-                  },
-                ),
-              );
-            }
-            return areEmailsSame;
-          }),
+        const emailsToInvite = nonExistentUserEmails.filter(
+          (email) =>
+            !invites.some((i) => {
+              const areEmailsSame = this.compareEmail(i.email, email, {
+                UNIQUE_GMAIL_VALIDATION: AppConfig.uniqueGmailValidation,
+              });
+              if (areEmailsSame) {
+                failed.push(
+                  assign(
+                    {},
+                    {
+                      email: i.email,
+                      message: errMessageForAlreadyInvitedUsers,
+                    },
+                  ),
+                );
+              }
+              return areEmailsSame;
+            }),
         );
-        nonExistentUserEmails.forEach((email) => {
+        emailsToInvite.forEach((email) => {
           const dataNew = cloneDeep(data);
 
           dataNew.email = email.toLowerCase();
@@ -585,7 +586,7 @@ export class ProjectMemberInviteService {
         });
       } catch (error) {
         this.logger.error(error);
-        forEach(inviteEmails, (email) =>
+        inviteEmails.forEach((email) =>
           failed.push(assign({}, { email, message: error.statusText })),
         );
       }
