@@ -1,5 +1,5 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { PrismaPg } from '@prisma/adapter-pg';
+import { createPostgresAdapter } from '../../../prisma-adapter';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { LoggerService } from './logger.service';
 import { PrismaErrorService } from './prisma-error.service';
@@ -12,7 +12,6 @@ import { PrismaErrorService } from './prisma-error.service';
  * centralizes datasource configuration, connection pooling parameters, and
  * slow-query monitoring.
  */
-// TODO (quality): These three helpers are module-level functions; consider converting them to private static methods on PrismaService for better encapsulation and testability.
 /**
  * Resolves the interactive transaction timeout in milliseconds.
  *
@@ -22,7 +21,6 @@ function getTransactionTimeout(): number {
   return Number(process.env.PROJECT_SERVICE_PRISMA_TIMEOUT || 10000);
 }
 
-// TODO (quality): These three helpers are module-level functions; consider converting them to private static methods on PrismaService for better encapsulation and testability.
 /**
  * Resolves the datasource URL for Prisma.
  *
@@ -59,27 +57,6 @@ function getDatasourceUrl(): string | undefined {
   }
 }
 
-// TODO (quality): These three helpers are module-level functions; consider converting them to private static methods on PrismaService for better encapsulation and testability.
-/**
- * Extracts the Prisma schema name from a datasource URL.
- *
- * @param {string | undefined} datasourceUrl Datasource URL to inspect.
- * @returns {string | undefined} Schema name from the `schema` query param, if present.
- */
-function getSchemaFromDatasourceUrl(
-  datasourceUrl: string | undefined,
-): string | undefined {
-  if (!datasourceUrl) {
-    return undefined;
-  }
-
-  try {
-    return new URL(datasourceUrl).searchParams.get('schema') ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 @Injectable()
 /**
  * Singleton Prisma client with NestJS lifecycle integration.
@@ -103,11 +80,7 @@ export class PrismaService
    */
   constructor(private readonly prismaErrorService: PrismaErrorService) {
     const datasourceUrl = getDatasourceUrl();
-    const schema = getSchemaFromDatasourceUrl(datasourceUrl);
-    const adapter = new PrismaPg(
-      { connectionString: datasourceUrl },
-      schema ? { schema } : undefined,
-    );
+    const adapter = createPostgresAdapter(datasourceUrl);
 
     super({
       adapter,
