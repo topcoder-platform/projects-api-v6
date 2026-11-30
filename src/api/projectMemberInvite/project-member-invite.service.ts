@@ -53,6 +53,12 @@ import {
 } from 'lodash';
 import { AppConfig } from 'config/config';
 
+interface InviteEmailMember {
+  userId?: number | string;
+  firstName?: string;
+  lastName?: string;
+}
+
 export const ALLOWED_PROJECT_MEMBER_INVITE_FIELDS = [
   'id',
   'createdAt',
@@ -100,7 +106,7 @@ export class ProjectMemberInviteService {
     query: FieldsQueryDto,
     req: Request,
   ): Promise<CreateInviteResponseDto> {
-    await this.checkProjectExist(projectId);
+    const project = await this.checkProjectExist(projectId);
 
     const authUser = req['authUser'] as JwtUser; // Extract authenticated user from request
 
@@ -129,13 +135,8 @@ export class ProjectMemberInviteService {
       ) &&
       !(
         // and if cannot invite copilot directly
-        (
-          dto.role === PROJECT_MEMBER_ROLE.COPILOT &&
-          Utils.hasPermissionByReq(
-            PERMISSION.CREATE_PROJECT_INVITE_COPILOT,
-            req,
-          )
-        )
+        dto.role === PROJECT_MEMBER_ROLE.COPILOT &&
+        Utils.hasPermissionByReq(PERMISSION.CREATE_PROJECT_INVITE_COPILOT, req)
       )
     ) {
       throw new ForbiddenException(
@@ -350,34 +351,58 @@ export class ProjectMemberInviteService {
             tx,
           );
 
-          const values = await Promise.all(promiseArray);
-
-          // eslint-disable-next-line @typescript-eslint/no-misused-promises
-          values.forEach(async (v: any) => {
-            // emit the event
-            const payload = assign(
-              { resource: RESOURCES.PROJECT_MEMBER_INVITE },
-              Object.assign({}, v, { source: 'work_manager' }),
-            );
-            await this.eventBus.postBusEvent(
-              EVENT.ROUTING_KEY.PROJECT_MEMBER_INVITE_CREATED,
-              payload,
-            );
-
-            this.logger.debug(`V: ${JSON.stringify(v)}`);
-            // send email invite (async)
-            if (v.email && !v.userId && v.status === INVITE_STATUS.PENDING) {
-              await this.sendInviteEmail(authUser, projectId, v);
-            }
-          });
-
-          return values;
+          return Promise.all(promiseArray);
         },
         {
           timeout: AppConfig.prismaTransactionTimeout,
         },
       );
     });
+
+    // Publish after the transaction commits so the action links refer to saved invites.
+    let initiator: InviteEmailMember | undefined;
+    for (const invite of values) {
+      await this.eventBus
+        .postBusEvent(EVENT.ROUTING_KEY.PROJECT_MEMBER_INVITE_CREATED, {
+          ...invite,
+          resource: RESOURCES.PROJECT_MEMBER_INVITE,
+          source: 'work_manager',
+        })
+        .catch(() =>
+          this.logger.error('Failed to publish invite-created event'),
+        );
+
+      if (invite.status !== INVITE_STATUS.PENDING) continue;
+
+      // Handle invitations only persist the member id. Use the address from
+      // the member lookup without adding it to the API response or domain event.
+      const member = inviteUsers.find(
+        (user) => String(user.userId) === String(invite.userId),
+      );
+      const recipient = invite.email || member?.email;
+      if (recipient) {
+        if (!initiator) {
+          const [details] =
+            authUser.userId == null
+              ? []
+              : await this.utilService
+                  .getMemberDetailsByUserIds([authUser.userId])
+                  .catch(() => []);
+          initiator = {
+            userId: authUser.userId,
+            firstName: details?.firstName || 'Connect',
+            lastName: details?.lastName || 'User',
+          };
+        }
+        await this.sendInviteEmail(
+          project,
+          invite,
+          recipient,
+          member,
+          initiator,
+        );
+      }
+    }
 
     // populate successful invites with user details if required
     values = await this.utilService.getObjectsWithMemberDetails(
@@ -474,7 +499,9 @@ export class ProjectMemberInviteService {
         // whom we are inviting, because Identity Service could possibly (maybe) return
         // users with emails whom we didn't search for
         const existentUsers = foundUsers.filter((foundUser) =>
-          includes(inviteEmails, foundUser.email),
+          inviteEmails.some(
+            (email) => toLower(email) === toLower(foundUser.email),
+          ),
         );
 
         // existent user we will invite by userId and email
@@ -1305,7 +1332,7 @@ export class ProjectMemberInviteService {
    * @param projectId - ID of the associated project
    */
   private async checkProjectExist(projectId: number) {
-    const entity: any = await this.prisma.project.findUnique({
+    const entity = await this.prisma.project.findUnique({
       where: {
         id: projectId,
       },
@@ -1314,6 +1341,7 @@ export class ProjectMemberInviteService {
     if (!entity) {
       throw new NotFoundException(`Not found project of id ${projectId}`);
     }
+    return entity;
   }
 
   /**
@@ -1328,66 +1356,87 @@ export class ProjectMemberInviteService {
     return found?.handle;
   };
 
-  /**
-   * Send invite email
-   * @param {Object} authUser auth user
-   * @param {Number} projectId project id
-   * @param {Object} invite the member to invite
-   */
-  private async sendInviteEmail(authUser, projectId, invite) {
-    this.logger.debug(
-      `Sending invite email: ${projectId}, ${JSON.stringify(invite)}`,
-    );
-    this.logger.debug(authUser);
-    const emailEventType = CONNECT_NOTIFICATION_EVENT.EXTERNAL_ACTION_EMAIL;
-    const promises = [
-      this.prisma.project.findFirst({
-        where: { id: projectId },
-      }),
-      this.utilService.getMemberDetailsByUserIds([authUser.userId]),
-    ];
-    return Promise.all(promises)
-      .then((responses) => {
-        this.logger.debug(responses);
-        const project = responses[0];
-        const initiator =
-          responses[1] && responses[1].length
-            ? responses[1][0]
-            : {
-                userId: authUser.userId,
-                firstName: 'Connect',
-                lastName: 'User',
-              };
-        const payload = {
-          data: {
-            work_manager_url: AppConfig.workManagerUrl,
-            accountsAppURL: AppConfig.accountsAppUrl,
-            subject: AppConfig.inviteEmailSubject,
-            projects: [
-              {
-                name: project.name,
-                projectId,
-                sections: [
-                  {
-                    EMAIL_INVITES: true,
-                    title: AppConfig.inviteEmailSectionTitle,
-                    projectName: project.name,
-                    projectId,
-                    initiator,
-                    isSSO: Utils.isSSO(project),
-                  },
-                ],
-              },
-            ],
-          },
-          sendgrid_template_id: TEMPLATE_IDS.COPILOT_ALREADY_PART_OF_PROJECT,
-          recipients: [invite.email],
-          version: 'v3',
+  private async sendInviteEmail(
+    project: { id: bigint; name: string },
+    invite: { id: bigint; userId: bigint | null },
+    recipient: string,
+    member: InviteEmailMember | undefined,
+    sender: InviteEmailMember,
+  ) {
+    const knownUser = invite.userId != null;
+    const dedicatedTemplate = knownUser
+      ? process.env.SENDGRID_PROJECT_INVITATION_KNOWN_USER_TEMPLATE_ID
+      : process.env.SENDGRID_PROJECT_INVITATION_UNKNOWN_USER_TEMPLATE_ID;
+    const legacyTemplate =
+      process.env.SENDGRID_TEMPLATE_PROJECT_MEMBER_INVITED ||
+      TEMPLATE_IDS.PROJECT_MEMBER_INVITED;
+    const projectId = String(project.id);
+    const workManagerUrl = AppConfig.workManagerUrl.replace(/\/+$/, '');
+    const actionUrl = `${workManagerUrl}/projects/${projectId}/invitation`;
+    const joinProjectUrl = `${actionUrl}/accepted?source=email`;
+
+    try {
+      let data: Record<string, unknown>;
+      if (dedicatedTemplate && dedicatedTemplate !== legacyTemplate) {
+        const actions = knownUser
+          ? {
+              joinProjectUrl,
+              declineProjectUrl: `${actionUrl}/refused?source=email`,
+            }
+          : {
+              registerUrl: `${AppConfig.accountsAppUrl.replace(/\/+$/, '')}/?${new URLSearchParams(
+                {
+                  mode: 'signUp',
+                  regSource: 'tcBusiness',
+                  retUrl: joinProjectUrl,
+                },
+              )}`,
+            };
+        data = {
+          projectName: project.name,
+          projectId,
+          firstName: member?.firstName || '',
+          lastName: member?.lastName || '',
+          initiatorFirstName: sender.firstName,
+          initiatorLastName: sender.lastName,
+          ...actions,
         };
-        return this.eventBus.postBusEvent(emailEventType, payload);
-      })
-      .catch((error) => {
-        this.logger.error(error);
-      });
+      } else {
+        data = {
+          workManagerUrl,
+          accountsAppURL: AppConfig.accountsAppUrl,
+          subject: AppConfig.inviteEmailSubject,
+          projects: [
+            {
+              name: project.name,
+              projectId,
+              sections: [
+                {
+                  EMAIL_INVITES: true,
+                  title: AppConfig.inviteEmailSectionTitle,
+                  projectName: project.name,
+                  projectId,
+                  initiator: sender,
+                  isSSO: knownUser,
+                },
+              ],
+            },
+          ],
+        };
+      }
+      await this.eventBus.postBusEvent(
+        CONNECT_NOTIFICATION_EVENT.EXTERNAL_ACTION_EMAIL,
+        {
+          recipients: [recipient.trim().toLowerCase()],
+          sendgrid_template_id: dedicatedTemplate || legacyTemplate,
+          version: 'v3',
+          data,
+        },
+      );
+    } catch {
+      this.logger.error(
+        `Failed to publish invitation email for invite ${String(invite.id)}`,
+      );
+    }
   }
 }
