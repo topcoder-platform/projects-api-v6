@@ -13,7 +13,7 @@ export const AppConfig = {
   identityServiceEndpoint: process.env.IDENTITY_SERVICE_ENDPOINT || 'http://localhost:4000/identity',
   memberServiceEndpoint: process.env.MEMBER_SERVICE_ENDPOINT || 'https://api.topcoder-dev.com/v5/members',
   copilotPortalUrl: process.env.COPILOT_PORTAL_URL || 'https://copilots.topcoder-dev.com',
-  workManagerUrl: process.env.WORK_MANAGER_URL || 'https://challenges.topcoder-dev.com',
+  workManagerUrl: process.env.WORK_MANAGER_URL || 'https://work.topcoder-dev.com',
   accountsAppUrl: process.env.ACCOUNTS_APP_URL || 'https://accounts.topcoder-dev.com',
   inviteEmailSubject: process.env.INVITE_EMAIL_SUBJECT || 'You are invited to Topcoder',
   inviteEmailSectionTitle: process.env.INVITE_EMAIL_SECTION_TITLE || 'Project Invitation',
