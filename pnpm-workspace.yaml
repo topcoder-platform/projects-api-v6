@@ -1,6 +1,6 @@
 packages:
-- .
-- packages/projects-prisma-client
+  - .
+  - packages/projects-prisma-client
 allowBuilds:
   '@nestjs/core': true
   '@prisma/engines': true
@@ -10,17 +10,24 @@ allowBuilds:
   '@prisma/client': true
   '@parcel/watcher': true
   unrs-resolver: true
-  ? prisma-client-5d2436c7af7cc0fe720cc0561c355f368c67488b5a6ab60825ecca51961068c9@https://codeload.github.com/topcoder-platform/challenge-api-v6/tar.gz/8ca7e4d065d15a077c648e4d04b85b73276cc078#path:packages/challenge-prisma-client
-  : set this to true or false
-  ? prisma-client-9a7bd3faffe1bf759b7e5a9b9ac8d565b584cea16eb6514ab6a17128077ad3a9@https://codeload.github.com/topcoder-platform/resource-api-v6/tar.gz/c64ffdccbed62533528dce55d33484be5e035d89#path:packages/resources-prisma-client
-  : set this to true or false
-  ? prisma-client-9c498510e6ff16cc8439dcdf50ce209a44b2b4761bc0953588513676bcc12257@https://codeload.github.com/topcoder-platform/member-api-v6/tar.gz/a0ffd68bd7c63bbf525459b1e195d6d38ab26a91#path:packages/member-prisma-client
-  : set this to true or false
+  prisma-client-5d2436c7af7cc0fe720cc0561c355f368c67488b5a6ab60825ecca51961068c9@https://codeload.github.com/topcoder-platform/challenge-api-v6/tar.gz/8ca7e4d065d15a077c648e4d04b85b73276cc078#path:packages/challenge-prisma-client: false
+  prisma-client-9a7bd3faffe1bf759b7e5a9b9ac8d565b584cea16eb6514ab6a17128077ad3a9@https://codeload.github.com/topcoder-platform/resource-api-v6/tar.gz/c64ffdccbed62533528dce55d33484be5e035d89#path:packages/resources-prisma-client: false
+  prisma-client-9c498510e6ff16cc8439dcdf50ce209a44b2b4761bc0953588513676bcc12257@https://codeload.github.com/topcoder-platform/member-api-v6/tar.gz/a0ffd68bd7c63bbf525459b1e195d6d38ab26a91#path:packages/member-prisma-client: false
   prisma-client-5d2436c7af7cc0fe720cc0561c355f368c67488b5a6ab60825ecca51961068c9: false
   prisma-client-9a7bd3faffe1bf759b7e5a9b9ac8d565b584cea16eb6514ab6a17128077ad3a9: false
   prisma-client-9c498510e6ff16cc8439dcdf50ce209a44b2b4761bc0953588513676bcc12257: false
+  '@topcoder/challenge-api-v6@https://codeload.github.com/topcoder-platform/challenge-api-v6/tar.gz/4be7af7df425e836020428ca4ed317e120289de9#path:packages/challenge-prisma-client': false
+  prisma-client-78e089df1f5a5865043662e8e8189cf659f4f4558a239153ed1847f138ff847c@https://codeload.github.com/topcoder-platform/member-api-v6/tar.gz/3eac58b10ce1384866e517f724d79f55ad39f58a#path:packages/member-prisma-client: false
+  prisma-client-9f97a39eec082d40239c345b858ab2195a94c2a5bbb3ef627ef0c8097ac7ec5d@https://codeload.github.com/topcoder-platform/resource-api-v6/tar.gz/b7c10fc42c0f64a8d18e3e0a2ab41cb8ae52360f#path:packages/resources-prisma-client: false
 blockExoticSubdeps: false
+minimumReleaseAgeExclude:
+  - '@nestjs/common@12.6.3'
+  - '@nestjs/core@12.6.3'
+  - '@nestjs/platform-express@12.6.3'
+  - '@nestjs/testing@12.6.3'
 overrides:
+  terser@^5: 5.51.4
+  cross-spawn@^7: 7.1.2
   brace-expansion@^1: 1.1.21
   fast-uri@^3: 3.1.9
   file-type@>=13.0.0 <21.3.2: 21.3.2
@@ -33,8 +40,8 @@ overrides:
   brace-expansion@^2: 2.1.7
   brace-expansion@>=3: 5.0.12
   minimatch@<9: file:tools/minimatch-compat
-  minimatch@>=9: 11.0.3
-  glob@>=9: 14.0.3
+  minimatch@>=9: 11.0.10
+  glob@>=9: 14.0.7
   body-parser@^2: 2.4.0
   proxy-addr: 2.0.8
   '@xhmikosr/decompress@^10': 10.2.2
@@ -50,7 +57,7 @@ overrides:
   tc-core-library-js: https://codeload.github.com/topcoder-platform/tc-core-library-js/tar.gz/c7c8fab502b7152dd06b1ce46cdb703e0e13b357
   deepmerge-ts: 8.0.0
   defu: 6.1.7
-  effect@^3: 3.22.0
+  effect@^3: 3.22.1
   hono@^4: 4.12.34
   '@prisma/config@6.19.3>deepmerge-ts': 8.0.0
   ajv@^6: 6.14.0

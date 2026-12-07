@@ -6,7 +6,7 @@
   "deployRoleArn": "arn:aws:iam::811668436784:role/projects-api-v6-dev-deploy",
   "taskRoleArn": "arn:aws:iam::811668436784:role/tc-project-service-ecs-task-role",
   "executionRoleArn": "arn:aws:iam::811668436784:role/ecsTaskExecutionRole",
-  "cluster": "tc-project-service-serverless",
+  "cluster": "Project",
   "service": "projects-api-v6",
   "taskFamily": "projects-api-v6",
   "circleciOrgId": "947bef5e-1669-415d-b83c-4fc85155b7df",
@@ -15,5 +15,13 @@
   "branch": "dev",
   "images": {
     "projects-api-v6": "projects-api-v6"
+  },
+  "imageUsers": {
+    "projects-api-v6": "app"
+  },
+  "devJwtParameters": {
+    "projects-api-v6": [
+      "/config/common/global-appvar/JWT_ISSUER_POLICIES"
+    ]
   }
 }
