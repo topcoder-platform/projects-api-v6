@@ -1,5 +1,11 @@
 # projects-api-v6 — Data flow and classification
 
+## Personally identifiable information (PII)
+
+**Members and invitees.** Project membership links user IDs and roles to a customer project. An invitation can contain an email address before the invitee joins. Membership lists and invitation histories disclose these relationships. [schema.prisma](../prisma/schema.prisma) · [project-invite.controller.ts](../src/api/project-invite/project-invite.controller.ts)
+
+**Project documents.** Attachment rows hold a title, description, path and allowed-user IDs. A title or path can identify a person, and the referenced document can contain contact details or other PII. Apply project access controls to metadata, links and exports as well as to the underlying document. [schema.prisma](../prisma/schema.prisma) · [project-attachment.service.ts](../src/api/project-attachment/project-attachment.service.ts)
+
 ## Data in motion
 
 Load the project context after token verification. Apply the requested permission using the current project membership and the route's policy. Persist the project operation and publish the applicable event. Consumers must correlate the project identifier and event schema with the committed project state.
