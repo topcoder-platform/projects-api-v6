@@ -615,3 +615,7 @@ library revision, and tests legacy minimatch consumers through
 obsolete ESLint patches that forced a different Ajv major. Salesforce fallback
 queries now log a fixed diagnostic message rather than SQL containing
 configuration fields or account identifiers.
+
+## Production technical and security runbook
+
+[Service overview and runbook contents](docs/runbook-01-service-overview.md)
