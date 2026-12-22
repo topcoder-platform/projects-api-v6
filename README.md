@@ -398,6 +398,13 @@ Reference source: `.env.example`.
 | `SFDC_BILLING_ACCOUNT_NAME_FIELD` | - | `Billing_Account_name__c` | SOQL field name |
 | `SFDC_BILLING_ACCOUNT_MARKUP_FIELD` | - | `Mark_Up__c` | SOQL field name |
 | `SFDC_BILLING_ACCOUNT_ACTIVE_FIELD` | - | `Active__c` | SOQL field name |
+| `SALESFORCE_TOKEN_CACHE_TTL_MS` | - | `600000` | In-process Salesforce JWT-bearer token cache lifetime when the token response has no `expires_in` (refreshed early and on HTTP 401; `0` disables) |
+| `BILLING_ACCOUNT_CACHE_TTL_MS` | - | `600000` | In-process cache lifetime for billing-account lookups found in the Billing Accounts API / Salesforce (`0` disables) |
+| `BILLING_ACCOUNT_NEGATIVE_CACHE_TTL_MS` | - | `60000` | Cache lifetime for billing-account "not found" lookups (transport/auth failures are never cached) |
+| `BILLING_ACCOUNT_CACHE_MAX_ENTRIES` | - | `5000` | Maximum cached billing-account lookups per process |
+| `MEMBER_HANDLE_CACHE_TTL_MS` | - | `600000` | Cache lifetime for member handles resolved through the Member API fallback |
+| `MEMBER_HANDLE_NEGATIVE_CACHE_TTL_MS` | - | `60000` | Cache lifetime for user ids the Member API fallback could not resolve |
+| `MEMBER_HANDLE_CACHE_MAX_ENTRIES` | - | `10000` | Maximum cached Member API fallback handles per process |
 | `INVITE_EMAIL_SUBJECT` | - | - | Email subject for invites |
 | `SENDGRID_PROJECT_INVITATION_KNOWN_USER_TEMPLATE_ID` | - | - | SendGrid template ID for registered users (Join/Decline invite email) |
 | `SENDGRID_PROJECT_INVITATION_UNKNOWN_USER_TEMPLATE_ID` | - | - | SendGrid template ID for unregistered emails (Register invite email) |
@@ -412,6 +419,10 @@ Reference source: `.env.example`.
 | `API_PREFIX` | - | `v6` | Global route prefix |
 | `HEALTH_CHECK_TIMEOUT` | - | `60000` | Health check timeout (ms) |
 | `PROJECT_SERVICE_PRISMA_TIMEOUT` | - | `10000` | Prisma query timeout (ms) |
+| `PROJECT_SERVICE_DB_POOL_MAX` | - | URL `connection_limit`, else `20` (production) / `10` | node-postgres pool size for the primary Prisma client |
+| `PROJECT_SERVICE_DB_POOL_CONNECTION_TIMEOUT_MS` | - | URL `pool_timeout` x 1000, else `20000` (production) / no timeout | Max wait for a pooled connection |
+| `PROJECT_SERVICE_DB_POOL_IDLE_TIMEOUT_MS` | - | `30000` | Idle time before a pooled connection is closed |
+| `PROJECT_SERVICE_DB_STATEMENT_TIMEOUT_MS` | - | `30000` (production) / unset | `statement_timeout` applied to every pooled connection (`0` disables) |
 | `CORS_ALLOWED_ORIGIN` | - | - | Additional CORS origin (regex string) |
 | `NODE_ENV` | - | `development` | Node environment |
 

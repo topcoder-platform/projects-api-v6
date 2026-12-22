@@ -11,6 +11,8 @@ import { SERVICE_ENDPOINTS } from '../config/service-endpoints.config';
 import { LoggerService } from '../modules/global/logger.service';
 import { M2MService } from '../modules/global/m2m.service';
 import { SALESFORCE_OPPORTUNITY_ID_PATTERN } from '../utils/showcase-metadata.utils';
+import { readNonNegativeIntEnv } from '../utils/env.utils';
+import { TtlCache } from '../utils/ttl-cache';
 
 /** Account identity exposed by the Salesforce opportunity integration. */
 export interface BillingAccountSummary {
@@ -28,6 +30,35 @@ export interface BillingAccount {
   [key: string]: unknown;
 }
 
+/** Cached Salesforce JWT-bearer session. */
+interface SalesforceSession {
+  accessToken: string;
+  instanceUrl: string;
+}
+
+/** Default lifetime of a cached Salesforce token when `expires_in` is absent. */
+const DEFAULT_SALESFORCE_TOKEN_TTL_MS = 10 * 60 * 1000;
+/** Refresh Salesforce tokens this long before their reported expiry. */
+const SALESFORCE_TOKEN_REFRESH_SKEW_MS = 60 * 1000;
+/** Default lifetime of cached billing-account lookups. */
+const DEFAULT_BILLING_ACCOUNT_CACHE_TTL_MS = 10 * 60 * 1000;
+/** Default lifetime of cached "billing account not found" lookups. */
+const DEFAULT_BILLING_ACCOUNT_NEGATIVE_CACHE_TTL_MS = 60 * 1000;
+/** Default maximum number of cached billing-account lookups. */
+const DEFAULT_BILLING_ACCOUNT_CACHE_MAX_ENTRIES = 5000;
+
+/**
+ * Extracts an HTTP status code from an Axios-style error.
+ *
+ * @param error thrown value
+ * @returns response status, when present
+ */
+function getHttpStatus(error: unknown): number | undefined {
+  const status = (error as { response?: { status?: unknown } } | undefined)
+    ?.response?.status;
+  return typeof status === 'number' ? status : undefined;
+}
+
 /**
  * Billing Accounts API and Salesforce integration service.
  *
@@ -40,6 +71,14 @@ export interface BillingAccount {
  * `SALESFORCE_CLIENT_ID`, `SALESFORCE_CLIENT_AUDIENCE`
  * (or `SALESFORCE_AUDIENCE`), `SALESFORCE_SUBJECT`, and
  * `SALESFORCE_CLIENT_KEY`.
+ *
+ * Performance: Salesforce access tokens are cached in-process until shortly
+ * before expiry (`SALESFORCE_TOKEN_CACHE_TTL_MS` when Salesforce omits
+ * `expires_in`), and per-account lookups are cached with
+ * `BILLING_ACCOUNT_CACHE_TTL_MS` (found) and
+ * `BILLING_ACCOUNT_NEGATIVE_CACHE_TTL_MS` (not found), bounded by
+ * `BILLING_ACCOUNT_CACHE_MAX_ENTRIES`. Transport/auth failures are never cached.
+ * Concurrent identical lookups share one upstream request.
  */
 @Injectable()
 export class BillingAccountService {
@@ -63,6 +102,32 @@ export class BillingAccountService {
     process.env.SFDC_BILLING_ACCOUNT_MARKUP_FIELD || 'Mark_Up__c';
   private readonly sfdcBillingAccountActiveField =
     process.env.SFDC_BILLING_ACCOUNT_ACTIVE_FIELD || 'Active__c';
+  private readonly salesforceTokenTtlMs = readNonNegativeIntEnv(
+    'SALESFORCE_TOKEN_CACHE_TTL_MS',
+    DEFAULT_SALESFORCE_TOKEN_TTL_MS,
+  );
+  private readonly billingAccountCacheTtlMs = readNonNegativeIntEnv(
+    'BILLING_ACCOUNT_CACHE_TTL_MS',
+    DEFAULT_BILLING_ACCOUNT_CACHE_TTL_MS,
+  );
+  private readonly billingAccountNegativeCacheTtlMs = readNonNegativeIntEnv(
+    'BILLING_ACCOUNT_NEGATIVE_CACHE_TTL_MS',
+    DEFAULT_BILLING_ACCOUNT_NEGATIVE_CACHE_TTL_MS,
+  );
+  /**
+   * Per-account lookup cache. Keys are namespaced by source:
+   * `api:<id>` (Billing Accounts API), `sf:<id>` (Salesforce name/batch
+   * lookup) and `sf-default:<id>` (Salesforce default-account lookup).
+   * `null` values are cached "not found" results.
+   */
+  private readonly billingAccountCache = new TtlCache<BillingAccount | null>({
+    maxEntries: readNonNegativeIntEnv(
+      'BILLING_ACCOUNT_CACHE_MAX_ENTRIES',
+      DEFAULT_BILLING_ACCOUNT_CACHE_MAX_ENTRIES,
+    ),
+  });
+  private salesforceSession?: SalesforceSession & { expiresAt: number };
+  private salesforceSessionRequest?: Promise<SalesforceSession>;
 
   constructor(
     private readonly httpService: HttpService,
@@ -170,8 +235,6 @@ export class BillingAccountService {
         return [];
       }
 
-      // TODO (security + performance): cache the Salesforce access token until its expiry to reduce token surface area and latency.
-      const { accessToken, instanceUrl } = await this.authenticate();
       // Keep tc-project-service behavior: list by current user assignment and active BA.
       // SECURITY: SOQL injection mitigated by parseIntStrictly integer validation. If this validation is ever relaxed, parameterized queries must be used.
       const sql = `SELECT Topcoder_Billing_Account__r.Id, Topcoder_Billing_Account__r.TopCoder_Billing_Account_Id__c, Topcoder_Billing_Account__r.Billing_Account_Name__c, Topcoder_Billing_Account__r.Start_Date__c, Topcoder_Billing_Account__r.End_Date__c from Topcoder_Billing_Account_Resource__c tbar where Topcoder_Billing_Account__r.Active__c=true AND UserID__c='${normalizedUserId}'`;
@@ -179,11 +242,7 @@ export class BillingAccountService {
         'Querying legacy billing account details from Salesforce.',
       );
 
-      const records = await this.queryBillingAccountRecords(
-        sql,
-        accessToken,
-        instanceUrl,
-      );
+      const records = await this.runSalesforceQuery(sql);
 
       return records.map((record) => ({
         sfBillingAccountId: this.readAsString(
@@ -252,37 +311,17 @@ export class BillingAccountService {
         return null;
       }
 
-      const { accessToken, instanceUrl } = await this.authenticate();
-      // SECURITY: SOQL injection mitigated by parseIntStrictly integer validation. If this validation is ever relaxed, parameterized queries must be used.
-      const sql = `SELECT TopCoder_Billing_Account_Id__c, Mark_Up__c, Active__c, Start_Date__c, End_Date__c from Topcoder_Billing_Account__c tba where TopCoder_Billing_Account_Id__c='${normalizedBillingAccountId}'`;
-      this.logger.debug(
-        'Querying legacy billing account details from Salesforce.',
-      );
+      const billingAccountFromSalesforce =
+        await this.billingAccountCache.getOrLoad(
+          `sf-default:${normalizedBillingAccountId}`,
+          () =>
+            this.fetchDefaultBillingAccountFromSalesforce(
+              normalizedBillingAccountId,
+            ),
+          (account) => this.getBillingAccountCacheTtl(account),
+        );
 
-      const records = await this.queryBillingAccountRecords(
-        sql,
-        accessToken,
-        instanceUrl,
-      );
-
-      const firstRecord = records[0];
-      if (!firstRecord || typeof firstRecord !== 'object') {
-        return null;
-      }
-
-      return {
-        tcBillingAccountId: this.parseIntStrictly(
-          this.readAsString(firstRecord.TopCoder_Billing_Account_Id__c),
-        ),
-        markup: this.readAsNumber(
-          firstRecord[this.sfdcBillingAccountMarkupField],
-        ),
-        active: this.readAsBoolean(
-          firstRecord[this.sfdcBillingAccountActiveField],
-        ),
-        startDate: this.readAsString(firstRecord.Start_Date__c),
-        endDate: this.readAsString(firstRecord.End_Date__c),
-      };
+      return this.cloneBillingAccount(billingAccountFromSalesforce);
     } catch (error) {
       this.logger.warn(
         `Unable to fetch default billing account for billingAccountId=${billingAccountId}: ${
@@ -294,10 +333,50 @@ export class BillingAccountService {
   }
 
   /**
+   * Loads the legacy default-account record from Salesforce
+   * `Topcoder_Billing_Account__c`.
+   *
+   * @param normalizedBillingAccountId validated integer id
+   * @returns billing-account details, or `null` when Salesforce has no record
+   * @throws Error when authentication or the query fails (not cached)
+   */
+  private async fetchDefaultBillingAccountFromSalesforce(
+    normalizedBillingAccountId: string,
+  ): Promise<BillingAccount | null> {
+    // SECURITY: SOQL injection mitigated by parseIntStrictly integer validation. If this validation is ever relaxed, parameterized queries must be used.
+    const sql = `SELECT TopCoder_Billing_Account_Id__c, Mark_Up__c, Active__c, Start_Date__c, End_Date__c from Topcoder_Billing_Account__c tba where TopCoder_Billing_Account_Id__c='${normalizedBillingAccountId}'`;
+    this.logger.debug(
+      'Querying legacy billing account details from Salesforce.',
+    );
+
+    const records = await this.runSalesforceQuery(sql);
+
+    const firstRecord = records[0];
+    if (!firstRecord || typeof firstRecord !== 'object') {
+      return null;
+    }
+
+    return {
+      tcBillingAccountId: this.parseIntStrictly(
+        this.readAsString(firstRecord.TopCoder_Billing_Account_Id__c),
+      ),
+      markup: this.readAsNumber(
+        firstRecord[this.sfdcBillingAccountMarkupField],
+      ),
+      active: this.readAsBoolean(
+        firstRecord[this.sfdcBillingAccountActiveField],
+      ),
+      startDate: this.readAsString(firstRecord.Start_Date__c),
+      endDate: this.readAsString(firstRecord.End_Date__c),
+    };
+  }
+
+  /**
    * Resolves a billing-account record from the Billing Accounts API.
    *
    * Uses an M2M token and maps the response into the legacy billing-account
-   * shape returned by Projects API.
+   * shape returned by Projects API. Found and not-found (HTTP 404 or a payload
+   * without an id) results are cached; transport failures are not.
    *
    * @param billingAccountId normalized Topcoder billing-account id
    * @returns billing-account details or `null` when lookup fails
@@ -310,8 +389,36 @@ export class BillingAccountService {
     }
 
     try {
-      const token = await this.m2mService.getM2MToken();
-      const response = await firstValueFrom(
+      const account = await this.billingAccountCache.getOrLoad(
+        `api:${billingAccountId}`,
+        () => this.fetchBillingAccountFromBillingAccountsApi(billingAccountId),
+        (value) => this.getBillingAccountCacheTtl(value),
+      );
+      return this.cloneBillingAccount(account);
+    } catch (error) {
+      this.logger.warn(
+        `Unable to fetch default billing account from Billing Accounts API for billingAccountId=${billingAccountId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Performs the uncached Billing Accounts API lookup.
+   *
+   * @param billingAccountId normalized Topcoder billing-account id
+   * @returns mapped account, or `null` when the API reports it as not found
+   * @throws Error for M2M, transport, or non-404 HTTP failures
+   */
+  private async fetchBillingAccountFromBillingAccountsApi(
+    billingAccountId: string,
+  ): Promise<BillingAccount | null> {
+    const token = await this.m2mService.getM2MToken();
+    let response: { data?: unknown } | undefined;
+    try {
+      response = await firstValueFrom(
         this.httpService.get(
           `${this.billingAccountsApiUrl}/${billingAccountId}`,
           {
@@ -323,37 +430,56 @@ export class BillingAccountService {
           },
         ),
       );
-
-      const payload =
-        response?.data && typeof response.data === 'object'
-          ? (response.data as Record<string, unknown>)
-          : undefined;
-      const normalizedBillingAccountId =
-        this.readAsIdString(payload?.tcBillingAccountId) ||
-        this.readAsIdString(payload?.id);
-
-      if (!normalizedBillingAccountId) {
+    } catch (error) {
+      if (getHttpStatus(error) === 404) {
         return null;
       }
+      throw error;
+    }
 
-      return {
-        tcBillingAccountId: normalizedBillingAccountId,
-        name: this.readAsString(payload?.name),
-        startDate: this.readAsString(payload?.startDate),
-        endDate: this.readAsString(payload?.endDate),
-        active:
-          this.readAsBoolean(payload?.active) ??
-          this.readActiveFlagFromStatus(payload?.status),
-        markup: this.readAsNumber(payload?.markup),
-      };
-    } catch (error) {
-      this.logger.warn(
-        `Unable to fetch default billing account from Billing Accounts API for billingAccountId=${billingAccountId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+    const payload =
+      response?.data && typeof response.data === 'object'
+        ? (response.data as Record<string, unknown>)
+        : undefined;
+    const normalizedBillingAccountId =
+      this.readAsIdString(payload?.tcBillingAccountId) ||
+      this.readAsIdString(payload?.id);
+
+    if (!normalizedBillingAccountId) {
       return null;
     }
+
+    return {
+      tcBillingAccountId: normalizedBillingAccountId,
+      name: this.readAsString(payload?.name),
+      startDate: this.readAsString(payload?.startDate),
+      endDate: this.readAsString(payload?.endDate),
+      active:
+        this.readAsBoolean(payload?.active) ??
+        this.readActiveFlagFromStatus(payload?.status),
+      markup: this.readAsNumber(payload?.markup),
+    };
+  }
+
+  /**
+   * Resolves the cache TTL for a lookup result.
+   *
+   * @param account looked-up account, or `null` for not found
+   * @returns positive TTL for found accounts, negative TTL otherwise
+   */
+  private getBillingAccountCacheTtl(account: BillingAccount | null): number {
+    return account
+      ? this.billingAccountCacheTtlMs
+      : this.billingAccountNegativeCacheTtlMs;
+  }
+
+  /**
+   * Returns a shallow copy so callers cannot mutate cached entries.
+   */
+  private cloneBillingAccount(
+    account: BillingAccount | null | undefined,
+  ): BillingAccount | null {
+    return account ? { ...account } : null;
   }
 
   /**
@@ -412,52 +538,121 @@ export class BillingAccountService {
       return {};
     }
 
-    try {
-      const { accessToken, instanceUrl } = await this.authenticate();
-      const inClause = normalizedBillingAccountIds
-        .map((billingAccountId) => `'${billingAccountId}'`)
-        .join(',');
-      // SECURITY: SOQL injection mitigated by parseIntStrictly integer validation. If this validation is ever relaxed, parameterized queries must be used.
-      const sql = `SELECT TopCoder_Billing_Account_Id__c, ${this.sfdcBillingAccountNameField}, Start_Date__c, End_Date__c, ${this.sfdcBillingAccountActiveField} from Topcoder_Billing_Account__c tba where TopCoder_Billing_Account_Id__c IN (${inClause})`;
-      this.logger.debug(
-        'Querying legacy billing account details from Salesforce.',
-      );
+    const accounts: Record<string, BillingAccount> = {};
+    const pending: Promise<void>[] = [];
+    const idsToFetch: string[] = [];
+    let failureMessage: string | undefined;
 
-      const records = await this.queryBillingAccountRecords(
-        sql,
-        accessToken,
-        instanceUrl,
-      );
+    const collect = (id: string, account: BillingAccount | null): void => {
+      if (account) {
+        accounts[id] = { ...account };
+      }
+    };
 
-      return records.reduce<Record<string, BillingAccount>>((acc, record) => {
-        const normalizedBillingAccountId = this.parseIntStrictly(
-          this.readAsString(record?.TopCoder_Billing_Account_Id__c),
-        );
+    for (const id of normalizedBillingAccountIds) {
+      const cacheKey = `sf:${id}`;
+      const cached = this.billingAccountCache.get(cacheKey);
+      if (cached) {
+        collect(id, cached.value);
+        continue;
+      }
 
-        if (!normalizedBillingAccountId) {
-          return acc;
-        }
-
-        acc[normalizedBillingAccountId] = {
-          tcBillingAccountId: normalizedBillingAccountId,
-          name: this.readAsString(record?.[this.sfdcBillingAccountNameField]),
-          startDate: this.readAsString(record?.Start_Date__c),
-          endDate: this.readAsString(record?.End_Date__c),
-          active: this.readAsBoolean(
-            record?.[this.sfdcBillingAccountActiveField],
+      const inFlight = this.billingAccountCache.getInFlight(cacheKey);
+      if (inFlight) {
+        pending.push(
+          inFlight.then(
+            (account) => collect(id, account),
+            (error: unknown) => {
+              failureMessage =
+                error instanceof Error ? error.message : String(error);
+            },
           ),
-        };
+        );
+        continue;
+      }
 
-        return acc;
-      }, {});
-    } catch (error) {
-      this.logger.warn(
-        `Unable to fetch billing accounts by ids: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return {};
+      idsToFetch.push(id);
     }
+
+    if (idsToFetch.length) {
+      const batch = this.fetchSalesforceBillingAccountsByIds(idsToFetch);
+      for (const id of idsToFetch) {
+        const cacheKey = `sf:${id}`;
+        const lookup = batch.then((accountsById) => {
+          const account = accountsById[id] ?? null;
+          this.billingAccountCache.set(
+            cacheKey,
+            account,
+            this.getBillingAccountCacheTtl(account),
+          );
+          return account;
+        });
+        this.billingAccountCache.trackInFlight(cacheKey, lookup);
+        pending.push(
+          lookup.then(
+            (account) => collect(id, account),
+            (error: unknown) => {
+              failureMessage =
+                error instanceof Error ? error.message : String(error);
+            },
+          ),
+        );
+      }
+    }
+
+    await Promise.all(pending);
+
+    if (failureMessage !== undefined) {
+      this.logger.warn(
+        `Unable to fetch billing accounts by ids: ${failureMessage}`,
+      );
+    }
+
+    return accounts;
+  }
+
+  /**
+   * Performs one uncached Salesforce batch lookup.
+   *
+   * @param normalizedBillingAccountIds validated, unique integer ids
+   * @returns details keyed by id; ids absent from the map were not found
+   * @throws Error when authentication or the query fails (not cached)
+   */
+  private async fetchSalesforceBillingAccountsByIds(
+    normalizedBillingAccountIds: string[],
+  ): Promise<Record<string, BillingAccount>> {
+    const inClause = normalizedBillingAccountIds
+      .map((billingAccountId) => `'${billingAccountId}'`)
+      .join(',');
+    // SECURITY: SOQL injection mitigated by parseIntStrictly integer validation. If this validation is ever relaxed, parameterized queries must be used.
+    const sql = `SELECT TopCoder_Billing_Account_Id__c, ${this.sfdcBillingAccountNameField}, Start_Date__c, End_Date__c, ${this.sfdcBillingAccountActiveField} from Topcoder_Billing_Account__c tba where TopCoder_Billing_Account_Id__c IN (${inClause})`;
+    this.logger.debug(
+      'Querying legacy billing account details from Salesforce.',
+    );
+
+    const records = await this.runSalesforceQuery(sql);
+
+    return records.reduce<Record<string, BillingAccount>>((acc, record) => {
+      const normalizedBillingAccountId = this.parseIntStrictly(
+        this.readAsString(record?.TopCoder_Billing_Account_Id__c),
+      );
+
+      if (!normalizedBillingAccountId) {
+        return acc;
+      }
+
+      acc[normalizedBillingAccountId] = {
+        tcBillingAccountId: normalizedBillingAccountId,
+        name: this.readAsString(record?.[this.sfdcBillingAccountNameField]),
+        startDate: this.readAsString(record?.Start_Date__c),
+        endDate: this.readAsString(record?.End_Date__c),
+        active: this.readAsBoolean(
+          record?.[this.sfdcBillingAccountActiveField],
+        ),
+      };
+
+      return acc;
+    }, {});
   }
 
   /**
@@ -475,17 +670,100 @@ export class BillingAccountService {
   }
 
   /**
+   * Returns a Salesforce session, reusing a cached token until shortly before
+   * it expires. Concurrent callers share a single token request.
+   *
+   * @returns Salesforce auth session
+   * @throws Error when Salesforce returns an invalid auth response
+   */
+  private async authenticate(): Promise<SalesforceSession> {
+    const cachedSession = this.salesforceSession;
+    if (cachedSession && cachedSession.expiresAt > Date.now()) {
+      return {
+        accessToken: cachedSession.accessToken,
+        instanceUrl: cachedSession.instanceUrl,
+      };
+    }
+
+    if (this.salesforceSessionRequest) {
+      return this.salesforceSessionRequest;
+    }
+
+    const request = (async () => {
+      try {
+        const { session, expiresInMs } = await this.requestSalesforceSession();
+        const ttlMs = expiresInMs ?? this.salesforceTokenTtlMs;
+        const effectiveTtlMs =
+          ttlMs - Math.min(SALESFORCE_TOKEN_REFRESH_SKEW_MS, ttlMs / 2);
+        this.salesforceSession =
+          effectiveTtlMs > 0
+            ? { ...session, expiresAt: Date.now() + effectiveTtlMs }
+            : undefined;
+        return session;
+      } finally {
+        this.salesforceSessionRequest = undefined;
+      }
+    })();
+    this.salesforceSessionRequest = request;
+
+    return request;
+  }
+
+  /**
+   * Drops the cached Salesforce session when it still holds `accessToken`.
+   *
+   * @param accessToken token rejected by Salesforce
+   */
+  private invalidateSalesforceSession(accessToken: string): void {
+    if (this.salesforceSession?.accessToken === accessToken) {
+      this.salesforceSession = undefined;
+    }
+  }
+
+  /**
+   * Runs a SOQL query with the cached session, refreshing the token and
+   * retrying once when Salesforce rejects it with HTTP 401.
+   *
+   * @param sql SOQL query string
+   * @returns Salesforce records array
+   */
+  private async runSalesforceQuery(
+    sql: string,
+  ): Promise<Record<string, any>[]> {
+    const session = await this.authenticate();
+    try {
+      return await this.queryBillingAccountRecords(
+        sql,
+        session.accessToken,
+        session.instanceUrl,
+      );
+    } catch (error) {
+      if (getHttpStatus(error) !== 401) {
+        throw error;
+      }
+
+      this.invalidateSalesforceSession(session.accessToken);
+      const refreshedSession = await this.authenticate();
+      return this.queryBillingAccountRecords(
+        sql,
+        refreshedSession.accessToken,
+        refreshedSession.instanceUrl,
+      );
+    }
+  }
+
+  /**
    * Authenticates to Salesforce using JWT Bearer OAuth.
    *
    * Signs an RS256 JWT assertion and exchanges it for an access token +
    * instance URL.
    *
-   * @returns Salesforce auth session
+   * @returns Salesforce auth session plus the token lifetime when reported
    * @throws Error when Salesforce returns an invalid auth response
    */
-  private async authenticate(): Promise<{
-    accessToken: string;
-    instanceUrl: string;
+  private async requestSalesforceSession(): Promise<{
+    session: SalesforceSession;
+    expiresInMs?: number;
   }> {
     const clientId = process.env.SALESFORCE_CLIENT_ID || '';
     const audience = this.salesforceAudience;
@@ -526,9 +804,17 @@ export class BillingAccountService {
       throw new Error('Salesforce authentication response is invalid.');
     }
 
+    const expiresInSeconds = this.readAsNumber(response?.data?.expires_in);
+
     return {
-      accessToken,
-      instanceUrl,
+      session: {
+        accessToken,
+        instanceUrl,
+      },
+      expiresInMs:
+        expiresInSeconds !== undefined && expiresInSeconds > 0
+          ? expiresInSeconds * 1000
+          : undefined,
     };
   }
 

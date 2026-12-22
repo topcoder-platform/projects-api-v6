@@ -1,4 +1,5 @@
 import { HttpService } from '@nestjs/axios';
+import { generateKeyPairSync } from 'crypto';
 import { BadGatewayException, BadRequestException } from '@nestjs/common';
 import { of, throwError } from 'rxjs';
 import { M2MService } from '../modules/global/m2m.service';
@@ -335,5 +336,277 @@ describe('BillingAccountService', () => {
     await expect(
       service.getBillingAccountsForOpportunity('006UN00000XamntYAB'),
     ).rejects.toThrow('Unable to load opportunity billing accounts.');
+  });
+
+  describe('caching', () => {
+    const apiBase = 'https://billing-accounts.test/v6/billing-accounts';
+    const sfQueryUrl = 'https://sf.test/services/data/v37.0/query';
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privateKeyPem = privateKey
+      .export({ type: 'pkcs8', format: 'pem' })
+      .toString();
+    let now: number;
+
+    const notFound = () =>
+      throwError(() =>
+        Object.assign(new Error('Not Found'), { response: { status: 404 } }),
+      );
+    const unauthorized = () =>
+      throwError(() =>
+        Object.assign(new Error('Unauthorized'), {
+          response: { status: 401 },
+        }),
+      );
+    const tokenResponse = (token: string, expiresIn?: number) =>
+      of({
+        data: {
+          access_token: token,
+          instance_url: 'https://sf.test',
+          ...(expiresIn ? { expires_in: expiresIn } : {}),
+        },
+      });
+    const sfRecords = (records: Record<string, unknown>[]) =>
+      of({ data: { records } });
+
+    const createService = () =>
+      new BillingAccountService(
+        httpServiceMock as unknown as HttpService,
+        m2mServiceMock as unknown as M2MService,
+      );
+    type GetCall = [string, { headers: any; params: any }];
+    const getCalls = () => httpServiceMock.get.mock.calls as GetCall[];
+    const sfQueryCalls = () => getCalls().filter(([url]) => url === sfQueryUrl);
+    const apiCalls = () =>
+      getCalls().filter(([url]) => String(url).startsWith(apiBase));
+
+    beforeEach(() => {
+      now = 1_700_000_000_000;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      process.env.SALESFORCE_CLIENT_ID = 'client';
+      process.env.SALESFORCE_CLIENT_AUDIENCE = 'https://login.salesforce.com';
+      process.env.SALESFORCE_SUBJECT = 'integration-user';
+      process.env.SALESFORCE_CLIENT_KEY = privateKeyPem;
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('reuses a Salesforce token across lookups and single-flights concurrent token requests', async () => {
+      httpServiceMock.post.mockReturnValue(tokenResponse('sf-token-1'));
+      httpServiceMock.get.mockImplementation((url: string) =>
+        url === sfQueryUrl ? sfRecords([]) : notFound(),
+      );
+      service = createService();
+
+      await Promise.all([
+        service.getDefaultBillingAccount('101'),
+        service.getDefaultBillingAccount('102'),
+        service.getBillingAccountsForProject('1', '4001'),
+      ]);
+      await service.getDefaultBillingAccount('103');
+
+      expect(httpServiceMock.post).toHaveBeenCalledTimes(1);
+      expect(sfQueryCalls()).toHaveLength(4);
+      for (const [, options] of sfQueryCalls()) {
+        expect(options.headers.Authorization).toBe('Bearer sf-token-1');
+      }
+    });
+
+    it('refreshes the Salesforce token shortly before expires_in elapses', async () => {
+      httpServiceMock.post
+        .mockReturnValueOnce(tokenResponse('sf-token-1', 300))
+        .mockReturnValueOnce(tokenResponse('sf-token-2', 300));
+      httpServiceMock.get.mockImplementation((url: string) =>
+        url === sfQueryUrl ? sfRecords([]) : notFound(),
+      );
+      service = createService();
+
+      await service.getBillingAccountsForProject('1', '4001');
+      now += 239_000;
+      await service.getBillingAccountsForProject('1', '4001');
+      expect(httpServiceMock.post).toHaveBeenCalledTimes(1);
+
+      now += 2_000;
+      await service.getBillingAccountsForProject('1', '4001');
+      expect(httpServiceMock.post).toHaveBeenCalledTimes(2);
+      expect(sfQueryCalls().pop()?.[1].headers.Authorization).toBe(
+        'Bearer sf-token-2',
+      );
+    });
+
+    it('uses SALESFORCE_TOKEN_CACHE_TTL_MS when expires_in is absent', async () => {
+      process.env.SALESFORCE_TOKEN_CACHE_TTL_MS = '0';
+      httpServiceMock.post.mockReturnValue(tokenResponse('sf-token'));
+      httpServiceMock.get.mockImplementation(() => sfRecords([]));
+      service = createService();
+
+      await service.getBillingAccountsForProject('1', '4001');
+      await service.getBillingAccountsForProject('1', '4001');
+
+      expect(httpServiceMock.post).toHaveBeenCalledTimes(2);
+    });
+
+    it('refreshes the Salesforce token once when a query returns 401', async () => {
+      httpServiceMock.post
+        .mockReturnValueOnce(tokenResponse('stale-token'))
+        .mockReturnValueOnce(tokenResponse('fresh-token'));
+      httpServiceMock.get
+        .mockReturnValueOnce(unauthorized())
+        .mockReturnValueOnce(
+          sfRecords([
+            {
+              Topcoder_Billing_Account__r: {
+                Id: 'a1',
+                TopCoder_Billing_Account_Id__c: '555',
+                Billing_Account_name__c: 'Fresh',
+              },
+            },
+          ]),
+        );
+      service = createService();
+
+      const accounts = await service.getBillingAccountsForProject('1', '4001');
+
+      expect(accounts).toEqual([
+        expect.objectContaining({ tcBillingAccountId: '555', name: 'Fresh' }),
+      ]);
+      expect(httpServiceMock.post).toHaveBeenCalledTimes(2);
+      expect(httpServiceMock.get.mock.calls[1][1].headers.Authorization).toBe(
+        'Bearer fresh-token',
+      );
+    });
+
+    it('caches Billing Accounts API names and dedupes concurrent lookups', async () => {
+      delete process.env.SALESFORCE_CLIENT_ID;
+      httpServiceMock.get.mockImplementation((url: string) =>
+        of({ data: { id: Number(url.split('/').pop()), name: 'Acme' } }),
+      );
+      service = createService();
+
+      const [first, second] = await Promise.all([
+        service.getBillingAccountsByIds(['12', '13']),
+        service.getBillingAccountsByIds(['12']),
+      ]);
+      const third = await service.getBillingAccountsByIds(['12', '13']);
+      const defaultAccount = await service.getDefaultBillingAccount('13');
+
+      expect(first['12'].name).toBe('Acme');
+      expect(second['12'].name).toBe('Acme');
+      expect(third).toEqual(first);
+      expect(defaultAccount?.name).toBe('Acme');
+      expect(apiCalls()).toHaveLength(2);
+
+      third['12'].name = 'mutated';
+      const fourth = await service.getBillingAccountsByIds(['12']);
+      expect(fourth['12'].name).toBe('Acme');
+
+      now += 10 * 60 * 1000;
+      await service.getBillingAccountsByIds(['12']);
+      expect(apiCalls()).toHaveLength(3);
+    });
+
+    it('caches not-found results for the shorter negative TTL across API and Salesforce', async () => {
+      httpServiceMock.post.mockReturnValue(tokenResponse('sf-token'));
+      httpServiceMock.get.mockImplementation((url: string) =>
+        url === sfQueryUrl
+          ? sfRecords([
+              {
+                TopCoder_Billing_Account_Id__c: '21',
+                Billing_Account_name__c: 'Legacy',
+              },
+            ])
+          : notFound(),
+      );
+      service = createService();
+
+      const first = await service.getBillingAccountsByIds(['21', '22']);
+      now += 59_000;
+      const second = await service.getBillingAccountsByIds(['21', '22']);
+
+      expect(first).toEqual({
+        '21': expect.objectContaining({ name: 'Legacy' }),
+      });
+      expect(second).toEqual(first);
+      expect(apiCalls()).toHaveLength(2);
+      expect(sfQueryCalls()).toHaveLength(1);
+      expect(sfQueryCalls()[0][1].params.q).toContain("IN ('21','22')");
+
+      now += 2_000;
+      await service.getBillingAccountsByIds(['21', '22']);
+      expect(apiCalls()).toHaveLength(4);
+      // '21' stays cached as a Salesforce hit; only '22' is re-queried.
+      expect(sfQueryCalls()).toHaveLength(2);
+      expect(sfQueryCalls()[1][1].params.q).toContain("IN ('22')");
+    });
+
+    it('dedupes concurrent Salesforce batch lookups for the same id', async () => {
+      httpServiceMock.post.mockReturnValue(tokenResponse('sf-token'));
+      httpServiceMock.get.mockImplementation((url: string) =>
+        url === sfQueryUrl
+          ? sfRecords([
+              {
+                TopCoder_Billing_Account_Id__c: '31',
+                Billing_Account_name__c: 'Shared',
+              },
+            ])
+          : notFound(),
+      );
+      service = createService();
+
+      const results = await Promise.all([
+        service.getBillingAccountsByIds(['31']),
+        service.getBillingAccountsByIds(['31']),
+      ]);
+
+      expect(results[0]['31'].name).toBe('Shared');
+      expect(results[1]['31'].name).toBe('Shared');
+      expect(apiCalls()).toHaveLength(1);
+      expect(sfQueryCalls()).toHaveLength(1);
+    });
+
+    it('does not cache transport or Salesforce failures', async () => {
+      httpServiceMock.post.mockReturnValue(tokenResponse('sf-token'));
+      httpServiceMock.get.mockImplementation((url: string) =>
+        url === sfQueryUrl
+          ? throwError(() => new Error('salesforce down'))
+          : throwError(() => new Error('socket hang up')),
+      );
+      service = createService();
+
+      expect(await service.getBillingAccountsByIds(['41'])).toEqual({});
+      expect(await service.getDefaultBillingAccount('41')).toBeNull();
+      expect(await service.getBillingAccountsByIds(['41'])).toEqual({});
+
+      expect(apiCalls()).toHaveLength(3);
+      expect(sfQueryCalls()).toHaveLength(3);
+    });
+
+    it('caches the Salesforce default-account lookup', async () => {
+      httpServiceMock.post.mockReturnValue(tokenResponse('sf-token'));
+      httpServiceMock.get.mockImplementation((url: string) =>
+        url === sfQueryUrl
+          ? sfRecords([
+              {
+                TopCoder_Billing_Account_Id__c: '51',
+                Mark_Up__c: 0.5,
+                Active__c: true,
+              },
+            ])
+          : notFound(),
+      );
+      service = createService();
+
+      const first = await service.getDefaultBillingAccount('51');
+      const second = await service.getDefaultBillingAccount('51');
+
+      expect(first).toEqual(
+        expect.objectContaining({ tcBillingAccountId: '51', markup: 0.5 }),
+      );
+      expect(second).toEqual(first);
+      expect(second).not.toBe(first);
+      expect(apiCalls()).toHaveLength(1);
+      expect(sfQueryCalls()).toHaveLength(1);
+    });
   });
 });

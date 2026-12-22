@@ -1,5 +1,9 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { createPostgresAdapter } from '../../../prisma-adapter';
+import {
+  createPostgresAdapter,
+  PostgresPoolOptions,
+} from '../../../prisma-adapter';
+import { readOptionalNonNegativeIntEnv } from '../../utils/env.utils';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { LoggerService } from './logger.service';
 import { PrismaErrorService } from './prisma-error.service';
@@ -9,7 +13,7 @@ import { PrismaErrorService } from './prisma-error.service';
  *
  * This module provides the singleton database client used across the app and
  * wires database lifecycle hooks into NestJS startup/shutdown events. It also
- * centralizes datasource configuration, connection pooling parameters, and
+ * centralizes datasource configuration, node-postgres pool settings, and
  * slow-query monitoring.
  */
 /**
@@ -24,37 +28,89 @@ function getTransactionTimeout(): number {
 /**
  * Resolves the datasource URL for Prisma.
  *
- * In production, default connection-pool query parameters are appended when
- * absent.
- *
- * @returns {string | undefined} The resolved datasource URL or undefined when not configured.
+ * @returns {string | undefined} The configured DATABASE_URL, if any.
  */
 function getDatasourceUrl(): string | undefined {
-  const databaseUrl = process.env.DATABASE_URL;
+  return process.env.DATABASE_URL || undefined;
+}
 
+/**
+ * Reads a legacy Prisma pool URL parameter (`connection_limit`,
+ * `pool_timeout`). These are ignored by driver adapters, so explicit values
+ * are translated into node-postgres pool options for backward compatibility.
+ *
+ * @param databaseUrl datasource URL
+ * @param name query parameter name
+ * @returns parsed non-negative number, or undefined
+ */
+function readUrlIntParam(
+  databaseUrl: string | undefined,
+  name: string,
+): number | undefined {
   if (!databaseUrl) {
     return undefined;
   }
 
-  if (process.env.NODE_ENV !== 'production') {
-    return databaseUrl;
-  }
-
   try {
-    const url = new URL(databaseUrl);
-
-    if (!url.searchParams.has('connection_limit')) {
-      url.searchParams.set('connection_limit', '20');
+    const rawValue = new URL(databaseUrl).searchParams.get(name);
+    if (!rawValue) {
+      return undefined;
     }
 
-    if (!url.searchParams.has('pool_timeout')) {
-      url.searchParams.set('pool_timeout', '20');
-    }
-
-    return url.toString();
+    const parsed = Number(rawValue);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
   } catch {
-    return databaseUrl;
+    return undefined;
   }
+}
+
+/**
+ * Resolves node-postgres pool options for the primary Prisma client.
+ *
+ * Env overrides (all optional):
+ * - `PROJECT_SERVICE_DB_POOL_MAX` (default: URL `connection_limit`, else 20
+ *   in production / 10 otherwise)
+ * - `PROJECT_SERVICE_DB_POOL_CONNECTION_TIMEOUT_MS` (default: URL
+ *   `pool_timeout` seconds * 1000, else 20000 in production / pg default)
+ * - `PROJECT_SERVICE_DB_POOL_IDLE_TIMEOUT_MS` (default: 30000)
+ * - `PROJECT_SERVICE_DB_STATEMENT_TIMEOUT_MS` (default: 30000 in production,
+ *   unset otherwise; `0` disables)
+ *
+ * @param databaseUrl datasource URL
+ * @returns pool options passed to the Prisma PostgreSQL adapter
+ */
+export function getPrimaryPoolOptions(
+  databaseUrl: string | undefined,
+): PostgresPoolOptions {
+  const isProduction = process.env.NODE_ENV === 'production';
+  const urlConnectionLimit = readUrlIntParam(databaseUrl, 'connection_limit');
+  const urlPoolTimeoutSeconds = readUrlIntParam(databaseUrl, 'pool_timeout');
+
+  const max =
+    readOptionalNonNegativeIntEnv('PROJECT_SERVICE_DB_POOL_MAX') ??
+    (urlConnectionLimit ? Math.floor(urlConnectionLimit) : undefined) ??
+    (isProduction ? 20 : 10);
+  const connectionTimeoutMillis =
+    readOptionalNonNegativeIntEnv(
+      'PROJECT_SERVICE_DB_POOL_CONNECTION_TIMEOUT_MS',
+    ) ??
+    (urlPoolTimeoutSeconds !== undefined
+      ? Math.floor(urlPoolTimeoutSeconds * 1000)
+      : undefined) ??
+    (isProduction ? 20000 : undefined);
+  const idleTimeoutMillis =
+    readOptionalNonNegativeIntEnv('PROJECT_SERVICE_DB_POOL_IDLE_TIMEOUT_MS') ??
+    30000;
+  const statementTimeout =
+    readOptionalNonNegativeIntEnv('PROJECT_SERVICE_DB_STATEMENT_TIMEOUT_MS') ??
+    (isProduction ? 30000 : undefined);
+
+  return {
+    max: max > 0 ? max : undefined,
+    connectionTimeoutMillis,
+    idleTimeoutMillis,
+    statement_timeout: statementTimeout || undefined,
+  };
 }
 
 @Injectable()
@@ -80,7 +136,10 @@ export class PrismaService
    */
   constructor(private readonly prismaErrorService: PrismaErrorService) {
     const datasourceUrl = getDatasourceUrl();
-    const adapter = createPostgresAdapter(datasourceUrl);
+    const adapter = createPostgresAdapter(
+      datasourceUrl,
+      getPrimaryPoolOptions(datasourceUrl),
+    );
 
     super({
       adapter,
@@ -129,7 +188,8 @@ export class PrismaService
   /**
    * Connects Prisma when the module is initialized.
    *
-   * In production, also applies session-level database settings.
+   * Session settings such as `statement_timeout` are applied to every pooled
+   * connection via the adapter pool config (see `getPrimaryPoolOptions`).
    *
    * @returns {Promise<void>}
    * @throws Delegates connection errors to PrismaErrorService.handleError.
@@ -140,18 +200,6 @@ export class PrismaService
     try {
       await this.$connect();
       this.logger.log('Prisma connected successfully');
-
-      if (process.env.NODE_ENV === 'production') {
-        try {
-          // TODO (security): $executeRawUnsafe is used on line 120 to set statement_timeout. Although the string is hardcoded and not injectable, prefer $executeRaw with a tagged template or a Prisma-native option if one becomes available.
-          await this.$executeRawUnsafe('SET statement_timeout = 30000');
-          this.logger.log('Production connection settings configured');
-        } catch (error) {
-          this.logger.warn(
-            `Failed to apply production database session settings: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
     } catch (error) {
       this.prismaErrorService.handleError(error, 'connecting to database');
     }
