@@ -22,3 +22,43 @@ databaseTest(
     }
   },
 );
+
+describe('createPostgresAdapter pool options', () => {
+  it('forwards defined pool options to the node-postgres pool config', () => {
+    const adapter = createPostgresAdapter(
+      'postgresql://user:pass@localhost:5432/projects?schema=projects',
+      {
+        max: 20,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: undefined,
+        statement_timeout: 30000,
+      },
+    );
+    const config = (adapter as unknown as { config: Record<string, unknown> })
+      .config;
+
+    expect(config).toEqual(
+      expect.objectContaining({
+        connectionString:
+          'postgresql://user:pass@localhost:5432/projects?schema=projects',
+        max: 20,
+        idleTimeoutMillis: 30000,
+        statement_timeout: 30000,
+      }),
+    );
+    expect(config).not.toHaveProperty('connectionTimeoutMillis');
+    expect(typeof config.onConnect).toBe('function');
+  });
+
+  it('keeps the plain config when no options are supplied', () => {
+    const adapter = createPostgresAdapter(
+      'postgresql://user:pass@localhost:5432/projects',
+    );
+
+    expect(
+      (adapter as unknown as { config: Record<string, unknown> }).config,
+    ).toEqual({
+      connectionString: 'postgresql://user:pass@localhost:5432/projects',
+    });
+  });
+});

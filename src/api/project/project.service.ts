@@ -37,6 +37,8 @@ import {
 } from '../../shared/services/billingAccount.service';
 import { MemberService } from '../../shared/services/member.service';
 import { PermissionService } from '../../shared/services/permission.service';
+import { readNonNegativeIntEnv } from '../../shared/utils/env.utils';
+import { TtlCache } from '../../shared/utils/ttl-cache';
 import {
   publishProjectEvent,
   publishRawEvent as publishRawBusEvent,
@@ -127,6 +129,21 @@ type ProjectWithRawRelations = Project & {
  */
 export class ProjectService {
   private readonly logger = LoggerService.forRoot('ProjectService');
+  private readonly memberHandleCacheTtlMs = readNonNegativeIntEnv(
+    'MEMBER_HANDLE_CACHE_TTL_MS',
+    10 * 60 * 1000,
+  );
+  private readonly memberHandleNegativeCacheTtlMs = readNonNegativeIntEnv(
+    'MEMBER_HANDLE_NEGATIVE_CACHE_TTL_MS',
+    60 * 1000,
+  );
+  /**
+   * Member API handle-fallback cache keyed by normalized user id string.
+   * `null` values are cached misses (Member API returned no handle).
+   */
+  private readonly memberHandleFallbackCache = new TtlCache<string | null>({
+    maxEntries: readNonNegativeIntEnv('MEMBER_HANDLE_CACHE_MAX_ENTRIES', 10000),
+  });
 
   constructor(
     private readonly prisma: PrismaService,
@@ -179,11 +196,12 @@ export class ProjectService {
         take: perPage,
       }),
     ]);
-    const projectsWithMemberHandles =
-      await this.enrichProjectsWithMemberHandles(projects);
-    const billingAccountNamesById = await this.getBillingAccountNamesById(
-      projectsWithMemberHandles,
-    );
+    // Handle enrichment and billing-account names are independent lookups.
+    const [projectsWithMemberHandles, billingAccountNamesById] =
+      await Promise.all([
+        this.enrichProjectsWithMemberHandles(projects),
+        this.getBillingAccountNamesById(projects),
+      ]);
 
     const data = projectsWithMemberHandles.map((project) => {
       const billingAccountId = this.toOptionalBigintString(
@@ -277,6 +295,16 @@ export class ProjectService {
       );
     }
 
+    // Start the billing-account name lookup now so it overlaps with handle
+    // enrichment and permission checks; it is only awaited once access is
+    // granted. Lookup failures are already handled inside the service.
+    const billingAccountNamesPromise =
+      this.toOptionalBigintString(project.billingAccountId) !== undefined
+        ? this.getBillingAccountNamesById([project])
+        : Promise.resolve(new Map<string, string>());
+    // Avoid an unhandled rejection if access is denied before it is awaited.
+    billingAccountNamesPromise.catch(() => undefined);
+
     const [projectWithMemberHandles] =
       await this.enrichProjectsWithMemberHandles([project]);
     const projectWithRelations = projectWithMemberHandles || project;
@@ -322,9 +350,7 @@ export class ProjectService {
     const billingAccountId = this.toOptionalBigintString(
       projectWithRelations.billingAccountId,
     );
-    const billingAccountNamesById = billingAccountId
-      ? await this.getBillingAccountNamesById([projectWithRelations])
-      : new Map<string, string>();
+    const billingAccountNamesById = await billingAccountNamesPromise;
 
     return this.toDto({
       ...projectWithRequestedFields,
@@ -1399,16 +1425,39 @@ export class ProjectService {
   /**
    * Loads member handles through Member API as a fallback for DB handle lookups.
    *
+   * Results are cached per user id (`MEMBER_HANDLE_CACHE_TTL_MS` for resolved
+   * handles, `MEMBER_HANDLE_NEGATIVE_CACHE_TTL_MS` for misses) so user ids
+   * absent from `members.member` do not trigger a Member API call on every
+   * request. Thrown errors are not cached.
+   *
    * @param userIds User ids to resolve.
    * @returns Map keyed by normalized user id string.
    */
   private async fetchMemberHandlesViaMemberApi(
     userIds: bigint[],
   ): Promise<Map<string, string>> {
+    const handlesByUserId = new Map<string, string>();
+    const uncachedUserIds: bigint[] = [];
+
+    for (const userId of userIds) {
+      const cacheKey = userId.toString();
+      const cached = this.memberHandleFallbackCache.get(cacheKey);
+
+      if (!cached) {
+        uncachedUserIds.push(userId);
+      } else if (cached.value) {
+        handlesByUserId.set(cacheKey, cached.value);
+      }
+    }
+
+    if (!uncachedUserIds.length) {
+      return handlesByUserId;
+    }
+
     try {
       const memberDetails =
-        await this.memberService.getMemberDetailsByUserIds(userIds);
-      const handlesByUserId = memberDetails.reduce<Map<string, string>>(
+        await this.memberService.getMemberDetailsByUserIds(uncachedUserIds);
+      const fetchedHandlesByUserId = memberDetails.reduce<Map<string, string>>(
         (acc, memberDetail) => {
           const parsedUserId = this.parseUserIdValue(memberDetail.userId);
           const handle = this.toOptionalHandle(memberDetail.handle);
@@ -1422,8 +1471,28 @@ export class ProjectService {
         new Map(),
       );
 
+      for (const userId of uncachedUserIds) {
+        const cacheKey = userId.toString();
+        const handle = fetchedHandlesByUserId.get(cacheKey);
+
+        if (handle) {
+          handlesByUserId.set(cacheKey, handle);
+          this.memberHandleFallbackCache.set(
+            cacheKey,
+            handle,
+            this.memberHandleCacheTtlMs,
+          );
+        } else {
+          this.memberHandleFallbackCache.set(
+            cacheKey,
+            null,
+            this.memberHandleNegativeCacheTtlMs,
+          );
+        }
+      }
+
       this.logger.debug(
-        `Resolved ${handlesByUserId.size} member handle pairs from Member API fallback for ${userIds.length} user ids.`,
+        `Resolved ${fetchedHandlesByUserId.size} member handle pairs from Member API fallback for ${uncachedUserIds.length} uncached user ids.`,
       );
 
       return handlesByUserId;
@@ -1432,7 +1501,7 @@ export class ProjectService {
         `Failed Member API fallback for member handles: ${error instanceof Error ? error.message : String(error)}`,
         error instanceof Error ? error.stack : undefined,
       );
-      return new Map();
+      return handlesByUserId;
     }
   }
 

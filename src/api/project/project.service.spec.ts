@@ -2365,4 +2365,74 @@ describe('ProjectService', () => {
     );
     expect(eventUtils.publishRawEvent).not.toHaveBeenCalled();
   });
+
+  describe('member handle fallback cache', () => {
+    let now: number;
+
+    beforeEach(() => {
+      now = 1_700_000_000_000;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('caches Member API fallback hits and misses per user id', async () => {
+      prismaMock.$queryRaw.mockResolvedValue([
+        { userId: BigInt(1), handle: 'db-handle' },
+      ]);
+      memberServiceMock.getMemberDetailsByUserIds.mockResolvedValue([
+        { userId: 2, handle: 'api-handle' },
+      ]);
+      const lookup = (userIds: number[]) =>
+        (service as any).fetchMemberHandlesByUserId(
+          userIds.map((userId) => BigInt(userId)),
+        ) as Promise<Map<string, string>>;
+
+      const first = await lookup([1, 2, 3]);
+      const second = await lookup([1, 2, 3]);
+
+      expect(Object.fromEntries(first)).toEqual({
+        '1': 'db-handle',
+        '2': 'api-handle',
+      });
+      expect(Object.fromEntries(second)).toEqual(Object.fromEntries(first));
+      expect(memberServiceMock.getMemberDetailsByUserIds).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(memberServiceMock.getMemberDetailsByUserIds).toHaveBeenCalledWith([
+        BigInt(2),
+        BigInt(3),
+      ]);
+      expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(2);
+
+      // The miss for user 3 expires after the negative TTL; user 2 stays cached.
+      now += 61_000;
+      await lookup([1, 2, 3]);
+      expect(memberServiceMock.getMemberDetailsByUserIds).toHaveBeenCalledTimes(
+        2,
+      );
+      expect(
+        memberServiceMock.getMemberDetailsByUserIds,
+      ).toHaveBeenLastCalledWith([BigInt(3)]);
+    });
+
+    it('does not cache Member API failures', async () => {
+      prismaMock.$queryRaw.mockResolvedValue([]);
+      memberServiceMock.getMemberDetailsByUserIds
+        .mockRejectedValueOnce(new Error('member api down'))
+        .mockResolvedValueOnce([{ userId: 7, handle: 'recovered' }]);
+      const lookup = () =>
+        (service as any).fetchMemberHandlesByUserId([BigInt(7)]) as Promise<
+          Map<string, string>
+        >;
+
+      expect((await lookup()).size).toBe(0);
+      expect(Object.fromEntries(await lookup())).toEqual({ '7': 'recovered' });
+      expect(memberServiceMock.getMemberDetailsByUserIds).toHaveBeenCalledTimes(
+        2,
+      );
+    });
+  });
 });

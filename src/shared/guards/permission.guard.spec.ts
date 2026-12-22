@@ -267,6 +267,56 @@ describe('PermissionGuard', () => {
     expect(request.projectContext.projectInvitesLoaded).toBe(true);
   });
 
+  it('loads project members and invites concurrently', async () => {
+    reflectorMock.getAllAndOverride.mockReturnValue(['VIEW_PROJECT']);
+    permissionServiceMock.isNamedPermissionRequireProjectMembers.mockReturnValue(
+      true,
+    );
+    permissionServiceMock.isNamedPermissionRequireProjectInvites.mockReturnValue(
+      true,
+    );
+    permissionServiceMock.hasNamedPermission.mockReturnValue(true);
+
+    let resolveMembers: (rows: unknown[]) => void = () => undefined;
+    prismaServiceMock.projectMember.findMany.mockReturnValue(
+      new Promise((resolve) => {
+        resolveMembers = resolve;
+      }),
+    );
+    prismaServiceMock.projectMemberInvite.findMany.mockResolvedValue([]);
+
+    const request: any = {
+      user: { userId: '123', isMachine: false },
+      params: { projectId: '1001' },
+    };
+
+    const pending = guard.canActivate(createExecutionContext(request));
+    await Promise.resolve();
+
+    // The invite query starts before the member query has resolved.
+    expect(
+      prismaServiceMock.projectMemberInvite.findMany,
+    ).toHaveBeenCalledTimes(1);
+
+    resolveMembers([
+      {
+        id: BigInt(1),
+        projectId: BigInt(1001),
+        userId: BigInt(123),
+        role: 'customer',
+        isPrimary: true,
+        deletedAt: null,
+      },
+    ]);
+
+    await expect(pending).resolves.toBe(true);
+    expect(request.projectContext.projectMembersLoaded).toBe(true);
+    expect(request.projectContext.projectInvitesLoaded).toBe(true);
+    expect(request.projectContext.projectMembers).toEqual([
+      expect.objectContaining({ role: 'customer' }),
+    ]);
+  });
+
   it('throws BadRequestException when a required projectId is not numeric', async () => {
     reflectorMock.getAllAndOverride.mockReturnValue(['VIEW_PROJECT']);
     permissionServiceMock.isNamedPermissionRequireProjectMembers.mockReturnValue(

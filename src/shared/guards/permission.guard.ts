@@ -182,56 +182,62 @@ export class PermissionGuard implements CanActivate {
       request.projectContext.projectInvitesLoaded = false;
     }
 
-    if (
-      requiresProjectMembers &&
-      request.projectContext.projectMembersLoaded !== true
-    ) {
-      const projectMembers = await this.prisma.projectMember.findMany({
-        where: {
-          projectId: parsedProjectId,
-          deletedAt: null,
-        },
-        select: {
-          id: true,
-          projectId: true,
-          userId: true,
-          role: true,
-          isPrimary: true,
-          deletedAt: true,
-        },
-      });
+    const projectContext = request.projectContext;
+    const shouldLoadMembers =
+      requiresProjectMembers && projectContext.projectMembersLoaded !== true;
+    const shouldLoadInvites =
+      requiresProjectInvites && projectContext.projectInvitesLoaded !== true;
 
-      request.projectContext.projectMembers = projectMembers.map((member) => ({
+    // Members and invites are independent reads; run them concurrently.
+    const [projectMembers, projectInvites] = await Promise.all([
+      shouldLoadMembers
+        ? this.prisma.projectMember.findMany({
+            where: {
+              projectId: parsedProjectId,
+              deletedAt: null,
+            },
+            select: {
+              id: true,
+              projectId: true,
+              userId: true,
+              role: true,
+              isPrimary: true,
+              deletedAt: true,
+            },
+          })
+        : undefined,
+      shouldLoadInvites
+        ? this.prisma.projectMemberInvite.findMany({
+            where: {
+              projectId: parsedProjectId,
+              deletedAt: null,
+            },
+            select: {
+              id: true,
+              projectId: true,
+              userId: true,
+              email: true,
+              status: true,
+              deletedAt: true,
+            },
+          })
+        : undefined,
+    ]);
+
+    if (projectMembers) {
+      projectContext.projectMembers = projectMembers.map((member) => ({
         ...member,
         role: String(member.role),
       }));
-      request.projectContext.projectMembersLoaded = true;
+      projectContext.projectMembersLoaded = true;
     }
 
-    if (
-      requiresProjectInvites &&
-      request.projectContext.projectInvitesLoaded !== true
-    ) {
-      const projectInvites = await this.prisma.projectMemberInvite.findMany({
-        where: {
-          projectId: parsedProjectId,
-          deletedAt: null,
-        },
-        select: {
-          id: true,
-          projectId: true,
-          userId: true,
-          email: true,
-          status: true,
-          deletedAt: true,
-        },
-      });
-
-      request.projectContext.projectInvites = projectInvites.map((invite) => ({
+    if (projectInvites) {
+      projectContext.projectInvites = projectInvites.map((invite) => ({
         ...invite,
         status: String(invite.status),
       }));
-      request.projectContext.projectInvitesLoaded = true;
+      projectContext.projectInvitesLoaded = true;
     }
 
     return {
